@@ -61,6 +61,7 @@ usb_role_switch_find_by_fwnode(const struct fwnode_handle *fwnode);
 struct usb_role_switch *
 usb_role_switch_register(struct device *parent,
 			 const struct usb_role_switch_desc *desc);
+struct device *usb_role_switch_get_device(struct usb_role_switch *sw);
 void usb_role_switch_unregister(struct usb_role_switch *sw);
 
 void usb_role_switch_set_drvdata(struct usb_role_switch *sw, void *data);

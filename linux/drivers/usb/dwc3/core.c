@@ -9,6 +9,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/extcon.h>
 #include <linux/version.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -117,9 +118,13 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode)
 	dwc->current_dr_role = mode;
 }
 
-void dwc3_set_vbus(struct dwc3 *dwc, bool enable)
+int dwc3_set_vbus(struct dwc3 *dwc, bool enable)
 {
-	int ret;
+	int ret = 0;
+
+	/* A dedicated externally powered host must never source VBUS. */
+	if (!dwc->vbus_reg)
+		return 0;
 
 	if (enable != dwc->vbus_reg_enabled) {
 		if (enable)
@@ -130,24 +135,31 @@ void dwc3_set_vbus(struct dwc3 *dwc, bool enable)
 			dwc->vbus_reg_enabled = enable;
 	}
 
-	if (dwc->usb2_phy)
+	if (!dwc->dynamic_usb && dwc->usb2_phy)
 		otg_set_vbus(dwc->usb2_phy->otg, enable);
+	return ret;
 }
 
-static void __dwc3_set_mode(struct work_struct *work)
+/* Caller serializes connector notifications and sysfs writes with dwc->mutex. */
+static int dwc3_change_role(struct dwc3 *dwc, u32 desired_dr_role, bool source)
 {
-	struct dwc3 *dwc = work_to_dwc(work);
 	unsigned long flags;
-	int ret;
+	int ret = 0;
 	u32 reg;
-	u32 desired_dr_role;
 
-	mutex_lock(&dwc->mutex);
-	spin_lock_irqsave(&dwc->lock, flags);
-	desired_dr_role = dwc->desired_dr_role;
-	spin_unlock_irqrestore(&dwc->lock, flags);
+	/* Never leave boost on merely because the controller cannot resume. */
+	if (dwc->dynamic_usb && (!source || desired_dr_role != dwc->current_dr_role)) {
+		ret = dwc3_set_vbus(dwc, false);
+		if (ret)
+			return ret;
+	}
 
-	pm_runtime_get_sync(dwc->dev);
+	ret = pm_runtime_resume_and_get(dwc->dev);
+	if (ret < 0)
+		return ret;
+
+	if (dwc->dynamic_usb && desired_dr_role == dwc->current_dr_role)
+		goto power;
 
 	if (dwc->current_dr_role == DWC3_GCTL_PRTCAP_OTG)
 		dwc3_otg_update(dwc, 0);
@@ -210,13 +222,18 @@ static void __dwc3_set_mode(struct work_struct *work)
 
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
+	if (dwc->dynamic_usb)
+		dwc3_qcom_set_data_role(dwc->dev->parent,
+					desired_dr_role == DWC3_GCTL_PRTCAP_HOST);
+
 	switch (desired_dr_role) {
 	case DWC3_GCTL_PRTCAP_HOST:
 		ret = dwc3_host_init(dwc);
 		if (ret) {
 			dev_err(dwc->dev, "failed to initialize host\n");
 		} else {
-			dwc3_set_vbus(dwc, true);
+			if (!dwc->dynamic_usb)
+				dwc3_set_vbus(dwc, true);
 			phy_set_mode(dwc->usb2_generic_phy, PHY_MODE_USB_HOST);
 			phy_set_mode(dwc->usb3_generic_phy, PHY_MODE_USB_HOST);
 			if (dwc->dis_split_quirk) {
@@ -247,9 +264,84 @@ static void __dwc3_set_mode(struct work_struct *work)
 		break;
 	}
 
+	if (dwc->dynamic_usb && ret) {
+		if (desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE)
+			dwc3_event_buffers_cleanup(dwc);
+		spin_lock_irqsave(&dwc->lock, flags);
+		dwc->current_dr_role = 0;
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		goto out;
+	}
+power:
+	if (dwc->dynamic_usb && source) {
+		/* Recheck after reset and xHCI/gadget registration. */
+		if (atomic_read(&dwc->port_detached) ||
+		    extcon_get_state(dwc->edev, EXTCON_USB_HOST) != 1)
+			ret = -ENOTCONN;
+		else
+			ret = dwc3_set_vbus(dwc, true);
+	}
 out:
 	pm_runtime_mark_last_busy(dwc->dev);
 	pm_runtime_put_autosuspend(dwc->dev);
+	return ret;
+}
+
+int dwc3_apply_port_mode(struct dwc3 *dwc, enum dwc3_port_mode mode)
+{
+	bool attached, host, source;
+	int ret;
+
+	lockdep_assert_held(&dwc->mutex);
+	attached = extcon_get_state(dwc->edev, EXTCON_USB_HOST) == 1;
+	host = mode == DWC3_PORT_AUTO ? attached :
+		mode == DWC3_PORT_HOST || mode == DWC3_PORT_HOST_VBUS;
+	source = mode == DWC3_PORT_AUTO ? attached :
+		mode == DWC3_PORT_HOST_VBUS || mode == DWC3_PORT_DEVICE_VBUS;
+	if (source && !attached)
+		return -ENOTCONN;
+
+	ret = dwc3_change_role(dwc, host ? DWC3_GCTL_PRTCAP_HOST :
+			       DWC3_GCTL_PRTCAP_DEVICE, source);
+	if (!ret || mode == DWC3_PORT_AUTO)
+		dwc->port_mode = mode;
+	else if (!dwc->vbus_reg_enabled)
+		dwc->port_mode = dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST ?
+			DWC3_PORT_HOST : DWC3_PORT_DEVICE;
+	return ret;
+}
+
+static void __dwc3_set_mode(struct work_struct *work)
+{
+	struct dwc3 *dwc = work_to_dwc(work);
+	unsigned long flags;
+	u32 role;
+
+	mutex_lock(&dwc->mutex);
+	if (dwc->dynamic_usb) {
+		enum dwc3_port_mode mode = dwc->port_mode;
+		int ret;
+
+		/* A detach and a new attach can coalesce into one work item. */
+		if (atomic_xchg(&dwc->port_detached, 0) ||
+		    extcon_get_state(dwc->edev, EXTCON_USB_HOST) != 1) {
+			ret = dwc3_set_vbus(dwc, false);
+			if (ret)
+				dev_err(dwc->dev, "Cannot stop OTG boost: %d\n", ret);
+			if (mode == DWC3_PORT_HOST_VBUS)
+				mode = DWC3_PORT_HOST;
+			if (mode == DWC3_PORT_DEVICE_VBUS)
+				mode = DWC3_PORT_DEVICE;
+		}
+		ret = dwc3_apply_port_mode(dwc, mode);
+		if (ret)
+			dev_warn(dwc->dev, "USB mode update failed: %d\n", ret);
+	} else {
+		spin_lock_irqsave(&dwc->lock, flags);
+		role = dwc->desired_dr_role;
+		spin_unlock_irqrestore(&dwc->lock, flags);
+		dwc3_change_role(dwc, role, false);
+	}
 	mutex_unlock(&dwc->mutex);
 }
 
@@ -1808,9 +1900,15 @@ static int dwc3_probe(struct platform_device *pdev)
 
 	dwc3_get_properties(dwc);
 
-	dwc->vbus_reg = devm_regulator_get(dev, "vbus");
-	if (IS_ERR(dwc->vbus_reg))
-		return PTR_ERR(dwc->vbus_reg);
+	if (device_property_read_bool(dev, "xiaomi,external-vbus")) {
+		/* SMBCHG clears firmware boost before registering its supply. */
+		if (!dwc->usb_psy)
+			return -EPROBE_DEFER;
+	} else {
+		dwc->vbus_reg = devm_regulator_get(dev, "vbus");
+		if (IS_ERR(dwc->vbus_reg))
+			return PTR_ERR(dwc->vbus_reg);
+	}
 
 	dwc->reset = devm_reset_control_array_get_optional_shared(dev);
 	if (IS_ERR(dwc->reset)) {

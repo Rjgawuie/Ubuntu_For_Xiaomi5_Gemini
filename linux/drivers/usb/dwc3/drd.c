@@ -429,6 +429,9 @@ static int dwc3_drd_notifier(struct notifier_block *nb,
 {
 	struct dwc3 *dwc = container_of(nb, struct dwc3, edev_nb);
 
+	if (dwc->dynamic_usb && !event)
+		atomic_set(&dwc->port_detached, 1);
+
 	dwc3_set_mode(dwc, event ?
 		      DWC3_GCTL_PRTCAP_HOST :
 		      DWC3_GCTL_PRTCAP_DEVICE);
@@ -481,7 +484,9 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 		role = dwc->current_otg_role;
 		break;
 	default:
-		if (dwc->role_switch_default_mode == USB_DR_MODE_HOST)
+		if (dwc->dynamic_usb)
+			role = USB_ROLE_NONE;
+		else if (dwc->role_switch_default_mode == USB_DR_MODE_HOST)
 			role = USB_ROLE_HOST;
 		else
 			role = USB_ROLE_DEVICE;
@@ -489,6 +494,87 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 	}
 	spin_unlock_irqrestore(&dwc->lock, flags);
 	return role;
+}
+
+static const char * const port_modes[] = {
+	[DWC3_PORT_AUTO] = "otg",
+	[DWC3_PORT_DEVICE] = "device",
+	[DWC3_PORT_DEVICE_VBUS] = "device_vbus",
+	[DWC3_PORT_HOST] = "host_no_vbus",
+	[DWC3_PORT_HOST_VBUS] = "host",
+};
+
+static ssize_t mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	int len;
+
+	mutex_lock(&dwc->mutex);
+	len = sysfs_emit(buf, "%s\n", port_modes[dwc->port_mode]);
+	mutex_unlock(&dwc->mutex);
+	return len;
+}
+
+static ssize_t mode_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	int mode = sysfs_match_string(port_modes, buf);
+	int ret;
+
+	if (mode < 0)
+		return mode;
+	mutex_lock(&dwc->mutex);
+	ret = dwc3_apply_port_mode(dwc, mode);
+	mutex_unlock(&dwc->mutex);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(mode);
+
+static int dwc3_dynamic_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct dwc3 *dwc = usb_role_switch_get_drvdata(sw);
+	enum dwc3_port_mode mode;
+	int ret;
+
+	switch (role) {
+	case USB_ROLE_NONE:
+		mode = DWC3_PORT_AUTO;
+		break;
+	case USB_ROLE_HOST:
+		mode = DWC3_PORT_HOST_VBUS;
+		break;
+	case USB_ROLE_DEVICE:
+		mode = DWC3_PORT_DEVICE;
+		break;
+	default:
+		return -EINVAL;
+	}
+	mutex_lock(&dwc->mutex);
+	ret = dwc3_apply_port_mode(dwc, mode);
+	mutex_unlock(&dwc->mutex);
+	return ret;
+}
+
+static int dwc3_register_dynamic(struct dwc3 *dwc)
+{
+	struct usb_role_switch_desc desc = {
+		.name = "gemini",
+		.set = dwc3_dynamic_set,
+		.get = dwc3_usb_role_switch_get,
+		.allow_userspace_control = true,
+		.driver_data = dwc,
+	};
+	int ret;
+
+	dwc->role_sw = usb_role_switch_register(dwc->dev, &desc);
+	if (IS_ERR(dwc->role_sw))
+		return PTR_ERR(dwc->role_sw);
+	ret = device_create_file(usb_role_switch_get_device(dwc->role_sw),
+				 &dev_attr_mode);
+	if (ret)
+		usb_role_switch_unregister(dwc->role_sw);
+	return ret;
 }
 
 static int dwc3_setup_role_switch(struct dwc3 *dwc)
@@ -529,12 +615,20 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 }
 #else
 #define ROLE_SWITCH 0
+#define dwc3_register_dynamic(x) (-EOPNOTSUPP)
 #define dwc3_setup_role_switch(x) 0
 #endif
 
 int dwc3_drd_init(struct dwc3 *dwc)
 {
 	int ret, irq;
+
+	dwc->dynamic_usb = device_property_read_bool(dwc->dev, "xiaomi,dynamic-usb-role");
+	if (dwc->dynamic_usb &&
+	    (!ROLE_SWITCH || !IS_REACHABLE(CONFIG_USB_DWC3_QCOM) || !dwc->edev ||
+	     !of_device_is_compatible(dwc->dev->parent->of_node, "qcom,msm8996-dwc3") ||
+	     !device_property_read_bool(dwc->dev->parent, "xiaomi,dynamic-usb-role")))
+		return -EINVAL;
 
 	if (ROLE_SWITCH &&
 	    device_property_read_bool(dwc->dev, "usb-role-switch"))
@@ -549,6 +643,15 @@ int dwc3_drd_init(struct dwc3 *dwc)
 			return ret;
 		}
 
+		if (dwc->dynamic_usb) {
+			ret = dwc3_register_dynamic(dwc);
+			if (ret) {
+				extcon_unregister_notifier(dwc->edev, EXTCON_USB_HOST,
+							   &dwc->edev_nb);
+				cancel_work_sync(&dwc->drd_work);
+				return ret;
+			}
+		}
 		dwc3_drd_update(dwc);
 	} else {
 		dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_OTG);
@@ -594,6 +697,8 @@ void dwc3_drd_exit(struct dwc3 *dwc)
 					   &dwc->edev_nb);
 
 	cancel_work_sync(&dwc->drd_work);
+	if (dwc->dynamic_usb && dwc3_set_vbus(dwc, false))
+		dev_err(dwc->dev, "Failed to disable OTG boost on exit\n");
 
 	/* debug user might have changed role, clean based on current role */
 	switch (dwc->current_dr_role) {

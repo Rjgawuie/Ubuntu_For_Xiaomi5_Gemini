@@ -356,6 +356,13 @@ usb_role_switch_register(struct device *parent,
 }
 EXPORT_SYMBOL_GPL(usb_role_switch_register);
 
+/* Borrowed device, valid until usb_role_switch_unregister(). */
+struct device *usb_role_switch_get_device(struct usb_role_switch *sw)
+{
+	return &sw->dev;
+}
+EXPORT_SYMBOL_GPL(usb_role_switch_get_device);
+
 /**
  * usb_role_switch_unregister - Unregsiter USB Role Switch
  * @sw: USB Role Switch

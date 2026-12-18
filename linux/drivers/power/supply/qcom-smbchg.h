@@ -249,6 +249,8 @@ struct smbchg_chip {
 
 	spinlock_t sec_access_lock;
 	struct work_struct otg_reset_work;
+	bool disable_otg_boost;
+	bool dynamic_usb;
 
 	const struct smbchg_data *data;
 };

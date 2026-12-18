@@ -1175,6 +1175,12 @@ struct dwc3 {
 	enum usb_dr_mode	dr_mode;
 	u32			current_dr_role;
 	u32			desired_dr_role;
+	bool			dynamic_usb;
+	atomic_t		port_detached;
+	enum dwc3_port_mode {
+		DWC3_PORT_AUTO, DWC3_PORT_DEVICE, DWC3_PORT_DEVICE_VBUS,
+		DWC3_PORT_HOST, DWC3_PORT_HOST_VBUS,
+	} port_mode;
 	struct extcon_dev	*edev;
 	struct notifier_block	edev_nb;
 	enum usb_phy_interface	hsphy_mode;
@@ -1502,7 +1508,13 @@ struct dwc3_gadget_ep_cmd_params {
 
 /* prototypes */
 void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode);
-void dwc3_set_vbus(struct dwc3 *dwc, bool enable);
+int dwc3_set_vbus(struct dwc3 *dwc, bool enable);
+int dwc3_apply_port_mode(struct dwc3 *dwc, enum dwc3_port_mode mode);
+#if IS_REACHABLE(CONFIG_USB_DWC3_QCOM)
+void dwc3_qcom_set_data_role(struct device *parent, bool host);
+#else
+static inline void dwc3_qcom_set_data_role(struct device *parent, bool host) {}
+#endif
 void dwc3_set_mode(struct dwc3 *dwc, u32 mode);
 u32 dwc3_core_fifo_space(struct dwc3_ep *dep, u8 type);
 

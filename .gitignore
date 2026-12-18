@@ -2,3 +2,9 @@
 out
 build-kernel.sh
 build-clean.sh
+/*.deb
+/*.buildinfo
+/*.changes
+/boot/*.img
+/boot/*.simg
+/boot/*.txt

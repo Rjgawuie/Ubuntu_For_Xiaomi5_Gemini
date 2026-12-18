@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Dedicated powered peripheral only. No gadget or bus-powered OTG. */
+#include "msm8996-xiaomi-gemini-lgd-td4322.dts"
+
+&usb3 {
+	/delete-property/ extcon;
+};
+
+&usb3_dwc3 {
+	/delete-property/ extcon;
+	/delete-property/ vbus-supply;
+	dr_mode = "host";
+	xiaomi,external-vbus;
+};
+
+&hsusb_phy1 {
+	/delete-property/ extcon;
+};
+
+&pmi8994_smbchg {
+	xiaomi,disable-otg-boost;
+};

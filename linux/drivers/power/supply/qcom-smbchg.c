@@ -702,6 +702,27 @@ static int smbchg_otg_enable(struct regulator_dev *rdev)
 	struct smbchg_chip *chip = rdev_get_drvdata(rdev);
 	int ret;
 
+	if (chip->disable_otg_boost)
+		return -EPERM;
+
+	if (chip->dynamic_usb) {
+		u32 status;
+
+		/* Fail closed on source detection, overvoltage or bus errors. */
+		ret = regmap_read(chip->regmap,
+				  chip->base + SMBCHG_USB_CHGPTH_RT_STS, &status);
+		if (ret)
+			return ret;
+		if (status & (USBIN_SRC_DET_BIT | USBIN_OV_BIT))
+			return -EBUSY;
+		ret = regmap_read(chip->regmap,
+				  chip->base + SMBCHG_USB_CHGPTH_INPUT_STS, &status);
+		if (ret)
+			return ret;
+		if (status & (USBIN_9V | USBIN_UNREG | USBIN_LV))
+			return -EBUSY;
+	}
+
 	dev_dbg(chip->dev, "Enabling OTG VBUS regulator");
 
 	ret = regmap_update_bits(chip->regmap,
@@ -789,7 +810,7 @@ static void smbchg_otg_reset_worker(struct work_struct *work)
 	 * Only re-enable the OTG regulator if OTG is still present
 	 * after sleeping
 	 */
-	if (!smbchg_otg_is_present(chip))
+	if (chip->disable_otg_boost || !smbchg_otg_is_present(chip))
 		return;
 
 	ret = regmap_update_bits(chip->regmap,
@@ -1020,7 +1041,8 @@ static irqreturn_t smbchg_handle_otg_oc(int irq, void *data)
 	 * Try resetting the OTG regulator a few times, and only report
 	 * over-current if it persists.
 	 */
-	if (chip->data->reset_otg_on_oc) {
+	/* A delayed reset could re-enable boost after userspace disabled it. */
+	if (!chip->dynamic_usb && chip->data->reset_otg_on_oc) {
 		if (chip->otg_resets < NUM_OTG_RESET_RETRIES) {
 			schedule_work(&chip->otg_reset_work);
 			chip->otg_resets++;
@@ -1525,6 +1547,21 @@ static int smbchg_probe(struct platform_device *pdev)
 
 	spin_lock_init(&chip->sec_access_lock);
 	INIT_WORK(&chip->otg_reset_work, smbchg_otg_reset_worker);
+
+	/* Clear any boost left enabled by firmware before registering supplies. */
+	chip->disable_otg_boost = of_property_read_bool(chip->dev->of_node,
+						       "xiaomi,disable-otg-boost");
+	chip->dynamic_usb = of_property_read_bool(chip->dev->of_node,
+						  "xiaomi,dynamic-usb-role");
+	if (chip->disable_otg_boost || chip->dynamic_usb) {
+		ret = regmap_update_bits(chip->regmap,
+					 chip->base + SMBCHG_BAT_IF_CMD_CHG,
+					 OTG_EN_BIT, 0);
+		if (ret)
+			return dev_err_probe(chip->dev, ret, "Cannot disable OTG boost\n");
+		if (chip->disable_otg_boost)
+			dev_info(chip->dev, "OTG boost disabled for external VBUS\n");
+	}
 
 	/* Initialize OTG regulator */
 	chip->otg_rdesc.id = -1;

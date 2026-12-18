@@ -106,13 +106,14 @@ mkfs.ext4 rootfs-noble.img
 记录 rootfs UUID：
 
 ```bash
-ROOT_UUID="$(sudo blkid -s UUID -o value "~/rootfs-noble.img")"
+ROOT_UUID="$(sudo blkid -s UUID -o value ~/rootfs-noble.img)"
 printf '%s\n' "$ROOT_UUID" | tee ~/Ubuntu_For_Xiaomi5_Gemini/boot/rootfs-uuid.txt
 ```
 
 在主机上执行 debootstrap ：
 
 ```bash
+sudo mount ~/rootfs-noble.img ~/chroot
 sudo debootstrap --arch arm64 noble ~/chroot https://mirrors.aliyun.com/ubuntu-ports
 ```
 
@@ -156,12 +157,6 @@ rm -f /etc/apt/sources.list
 apt update && apt upgrade
 ```
 
-安装基础软件：
-
-```bash
-apt install man man-db bash-completion vim tmux network-manager chrony openssh-server initramfs-tools rfkill nano --no-install-recommends -y
-```
-
 配置语言、时区和 hostname：
 
 ```bash
@@ -172,6 +167,12 @@ rm /etc/localtime
 ln -s /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 
 echo 'xiaomi-5' > /etc/hostname
+```
+
+安装基础软件：
+
+```bash
+apt install man man-db bash-completion vim tmux network-manager chrony openssh-server initramfs-tools rfkill nano --no-install-recommends -y
 ```
 
 创建用户：
@@ -244,8 +245,8 @@ exit
 复制到 rootfs：
 
 ```bash
-sudo mkdir -p "~/chroot/usr/lib/firmware"
-sudo cp -a "~/Ubuntu_For_Xiaomi5_Gemini/firmware/*" "~/chroot/usr/lib/firmware/"
+sudo mkdir -p ~/chroot/usr/lib/firmware
+sudo cp -a ~/Ubuntu_For_Xiaomi5_Gemini/firmware/* ~/chroot/usr/lib/firmware/
 ```
 
 在chroot环境中执行：
@@ -350,7 +351,7 @@ cat Image.gz lgd.dtb > kernel-dtb-lgd
 生成 boot ：
 
 ```bash
-ROOT_UUID="$(cat "~/Ubuntu_For_Xiaomi5_Gemini/boot/rootfs-uuid.txt")"
+ROOT_UUID="$(cat ~/Ubuntu_For_Xiaomi5_Gemini/boot/rootfs-uuid.txt)"
 
 python3 ./mkbootimg/mkbootimg.py \
   --header_version 0 \
@@ -374,7 +375,7 @@ python3 ./mkbootimg/mkbootimg.py \
   --pagesize 4096 \
   --second_offset 0x00f00000 \
   --ramdisk initrd.img \
-  --cmdline "console=tty0 root=UUID=$ROOT_UUID rw loglevel=3 splash" \
+  --cmdline "console=tty0 root=UUID=$ROOT_UUID rw loglevel=3 splash isolcpus=1 nohz_full=1 rcu_nocbs=1" \
   --kernel kernel-dtb-lgd \
   --output boot-lgd.img
 ```
@@ -409,7 +410,7 @@ sudo umount ~/chroot
 转换为 Android sparse 镜像：
 
 ```bash
-img2simg ~/rootfs-noble.img "~/Ubuntu_For_Xiaomi5_Gemini/boot/rootfs.simg"
+img2simg ~/rootfs-noble.img ~/Ubuntu_For_Xiaomi5_Gemini/boot/rootfs.simg
 ```
 
 ---

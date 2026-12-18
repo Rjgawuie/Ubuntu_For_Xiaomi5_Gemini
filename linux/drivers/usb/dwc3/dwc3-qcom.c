@@ -132,6 +132,15 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 	}
 }
 
+void dwc3_qcom_set_data_role(struct device *parent, bool host)
+{
+	struct dwc3_qcom *qcom = dev_get_drvdata(parent);
+
+	dwc3_qcom_vbus_override_enable(qcom, !host);
+	qcom->mode = host ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
+}
+EXPORT_SYMBOL_GPL(dwc3_qcom_set_data_role);
+
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
 {
@@ -901,7 +910,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
 
 	/* enable vbus override for device mode */
-	if (qcom->mode != USB_DR_MODE_HOST)
+	if (qcom->mode != USB_DR_MODE_HOST &&
+	    !device_property_read_bool(dev, "xiaomi,dynamic-usb-role"))
 		dwc3_qcom_vbus_override_enable(qcom, true);
 
 	/* register extcon to override sw_vbus on Vbus change later */

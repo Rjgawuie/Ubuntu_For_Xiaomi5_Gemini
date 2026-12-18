@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "msm8996-xiaomi-gemini-lgd-td4322.dts"
+
+/* The core updates QSCRATCH together with the selected data role. */
+&usb3 {
+	/delete-property/ extcon;
+	xiaomi,dynamic-usb-role;
+};
+
+&usb3_dwc3 {
+	dr_mode = "otg";
+	xiaomi,dynamic-usb-role;
+};
+
+&pmi8994_smbchg {
+	xiaomi,dynamic-usb-role;
+};
