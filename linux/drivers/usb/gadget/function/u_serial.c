@@ -123,7 +123,6 @@ struct gs_port {
 	struct kfifo		port_write_buf;
 	wait_queue_head_t	drain_wait;	/* wait while writes drain */
 	bool                    write_busy;
-	wait_queue_head_t	close_wait;
 	bool			suspended;	/* port suspended */
 	bool			start_delayed;	/* delay start when suspended */
 
@@ -585,6 +584,32 @@ static int gs_start_io(struct gs_port *port)
 /* TTY Driver */
 
 /*
+ * An open tty can outlive gadget unbind. Pin its particular port until
+ * tty cleanup, including the interval between install and the first open.
+ */
+static int gs_install(struct tty_driver *driver, struct tty_struct *tty)
+{
+	struct portmaster *master = &ports[tty->index];
+	struct gs_port *port;
+	int ret = -ENODEV;
+
+	mutex_lock(&master->lock);
+	port = master->port;
+	if (port) {
+		ret = tty_port_install(&port->port, driver, tty);
+		if (!ret)
+			tty_port_get(&port->port);
+	}
+	mutex_unlock(&master->lock);
+	return ret;
+}
+
+static void gs_cleanup(struct tty_struct *tty)
+{
+	tty_port_put(tty->port);
+}
+
+/*
  * gs_open sets up the link between a gs_port and its associated TTY.
  * That link is broken *only* by TTY close(), and all driver methods
  * know that.
@@ -596,8 +621,13 @@ static int gs_open(struct tty_struct *tty, struct file *file)
 	int		status = 0;
 
 	mutex_lock(&ports[port_num].lock);
-	port = ports[port_num].port;
-	if (!port) {
+	port = container_of(tty->port, struct gs_port, port);
+	if (port != ports[port_num].port) {
+		/* tty_release calls close even for a failed reopen. */
+		spin_lock_irq(&port->port_lock);
+		if (port->port.count)
+			port->port.count++;
+		spin_unlock_irq(&port->port_lock);
 		status = -ENODEV;
 		goto out;
 	}
@@ -676,6 +706,10 @@ static void gs_close(struct tty_struct *tty, struct file *file)
 	struct gs_port *port = tty->driver_data;
 	struct gserial	*gser;
 
+	/* The first open may have failed before linking the tty. */
+	if (!port)
+		return;
+
 	spin_lock_irq(&port->port_lock);
 
 	if (port->port.count != 1) {
@@ -725,7 +759,6 @@ raced_with_open:
 	pr_debug("gs_close: ttyGS%d (%p,%p) done!\n",
 			port->port_num, tty, file);
 
-	wake_up(&port->close_wait);
 exit:
 	spin_unlock_irq(&port->port_lock);
 }
@@ -848,6 +881,8 @@ static int gs_break_ctl(struct tty_struct *tty, int duration)
 }
 
 static const struct tty_operations gs_tty_ops = {
+	.install =		gs_install,
+	.cleanup =		gs_cleanup,
 	.open =			gs_open,
 	.close =		gs_close,
 	.write =		gs_write,
@@ -1159,7 +1194,6 @@ gs_port_alloc(unsigned port_num, struct usb_cdc_line_coding *coding)
 	tty_port_init(&port->port);
 	spin_lock_init(&port->port_lock);
 	init_waitqueue_head(&port->drain_wait);
-	init_waitqueue_head(&port->close_wait);
 
 	INIT_DELAYED_WORK(&port->push, gs_rx_push);
 
@@ -1176,25 +1210,23 @@ out:
 	return ret;
 }
 
-static int gs_closed(struct gs_port *port)
-{
-	int cond;
-
-	spin_lock_irq(&port->port_lock);
-	cond = port->port.count == 0;
-	spin_unlock_irq(&port->port_lock);
-
-	return cond;
-}
-
 static void gserial_free_port(struct gs_port *port)
 {
 	cancel_delayed_work_sync(&port->push);
-	/* wait for old opens to finish */
-	wait_event(port->close_wait, gs_closed(port));
+
+	/*
+	 * A getty may have opened ttyGS before the host ever configured
+	 * the gadget. In that case gserial_disconnect() never hung it up.
+	 * Do not wait for userspace to close files during role switching.
+	 */
+	spin_lock_irq(&port->port_lock);
 	WARN_ON(port->port_usb != NULL);
-	tty_port_destroy(&port->port);
-	kfree(port);
+	if (port->port.tty)
+		tty_hangup(port->port.tty);
+	spin_unlock_irq(&port->port_lock);
+
+	/* tty_port is the first member of gs_port. */
+	tty_port_put(&port->port);
 }
 
 void gserial_free_line(unsigned char port_num)
@@ -1211,8 +1243,8 @@ void gserial_free_line(unsigned char port_num)
 	ports[port_num].port = NULL;
 	mutex_unlock(&ports[port_num].lock);
 
-	gserial_free_port(port);
 	tty_unregister_device(gs_tty_driver, port_num);
+	gserial_free_port(port);
 }
 EXPORT_SYMBOL_GPL(gserial_free_line);
 
@@ -1243,8 +1275,7 @@ int gserial_alloc_line_no_console(unsigned char *line_num)
 	/* ... and sysfs class devices, so mdev/udev make /dev/ttyGS* */
 
 	port = ports[port_num].port;
-	tty_dev = tty_port_register_device(&port->port,
-			gs_tty_driver, port_num, NULL);
+	tty_dev = tty_register_device(gs_tty_driver, port_num, NULL);
 	if (IS_ERR(tty_dev)) {
 		pr_err("%s: failed to register tty for port %d, err %ld\n",
 				__func__, port_num, PTR_ERR(tty_dev));

@@ -8,3 +8,6 @@ build-clean.sh
 /boot/*.img
 /boot/*.simg
 /boot/*.txt
+/boot/*.dtb
+/boot/*.gz
+/boot/kernel-dtb-*
