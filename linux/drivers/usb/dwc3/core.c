@@ -287,10 +287,24 @@ out:
 	return ret;
 }
 
+static enum smbchg_usb_policy dwc3_input_policy(struct dwc3 *dwc,
+					       enum dwc3_port_mode mode)
+{
+	if (mode == DWC3_PORT_AUTO)
+		return SMBCHG_USB_AUTO;
+
+	/* A real upstream USB host still owns the gadget current budget. */
+	if (extcon_get_state(dwc->edev, EXTCON_USB) != 0)
+		return SMBCHG_USB_UPSTREAM;
+	return SMBCHG_USB_INPUT;
+}
+
 int dwc3_apply_port_mode(struct dwc3 *dwc, enum dwc3_port_mode mode)
 {
+	enum dwc3_port_mode previous = dwc->port_mode;
 	bool attached, host, source;
-	int ret;
+	enum smbchg_usb_policy policy;
+	int ret, err;
 
 	lockdep_assert_held(&dwc->mutex);
 	attached = extcon_get_state(dwc->edev, EXTCON_USB_HOST) == 1;
@@ -301,13 +315,38 @@ int dwc3_apply_port_mode(struct dwc3 *dwc, enum dwc3_port_mode mode)
 	if (source && !attached)
 		return -ENOTCONN;
 
+	/* Commit the input policy before gadget teardown can request 0 mA. */
+	if (!source) {
+		ret = dwc3_set_vbus(dwc, false);
+		if (ret)
+			return ret;
+	}
+	policy = source ? SMBCHG_USB_SOURCE : dwc3_input_policy(dwc, mode);
+	ret = qcom_smbchg_set_policy(dwc->usb_psy, policy);
+	if (ret && source)
+		return ret;
+	if (ret)
+		dev_warn_ratelimited(dwc->dev, "USBIN input deferred: %d\n", ret);
+
 	ret = dwc3_change_role(dwc, host ? DWC3_GCTL_PRTCAP_HOST :
 			       DWC3_GCTL_PRTCAP_DEVICE, source);
-	if (!ret || mode == DWC3_PORT_AUTO)
+	if (!ret) {
 		dwc->port_mode = mode;
-	else if (!dwc->vbus_reg_enabled)
-		dwc->port_mode = dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST ?
-			DWC3_PORT_HOST : DWC3_PORT_DEVICE;
+		return 0;
+	}
+
+	/* A late CC change or regulator failure must not strand USBIN off. */
+	if (!dwc->vbus_reg_enabled) {
+		if (mode == DWC3_PORT_AUTO || previous == DWC3_PORT_AUTO)
+			dwc->port_mode = DWC3_PORT_AUTO;
+		else
+			dwc->port_mode = dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST ?
+					 DWC3_PORT_HOST : DWC3_PORT_DEVICE;
+		err = qcom_smbchg_set_policy(dwc->usb_psy,
+					     dwc3_input_policy(dwc, dwc->port_mode));
+		if (err)
+			dev_warn(dwc->dev, "USBIN rollback failed: %d\n", err);
+	}
 	return ret;
 }
 
@@ -1899,6 +1938,9 @@ static int dwc3_probe(struct platform_device *pdev)
 	dwc->regs_size	= resource_size(&dwc_res);
 
 	dwc3_get_properties(dwc);
+
+	if (device_property_read_bool(dev, "xiaomi,dynamic-usb-role") && !dwc->usb_psy)
+		return -EPROBE_DEFER;
 
 	if (device_property_read_bool(dev, "xiaomi,external-vbus")) {
 		/* SMBCHG clears firmware boost before registering its supply. */

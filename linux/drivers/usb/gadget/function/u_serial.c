@@ -28,6 +28,7 @@
 #include <linux/kthread.h>
 #include <linux/workqueue.h>
 #include <linux/kfifo.h>
+#include <linux/refcount.h>
 
 #include "u_serial.h"
 
@@ -87,6 +88,7 @@ static DEFINE_SPINLOCK(serial_port_lock);
 
 /* console info */
 struct gs_console {
+	refcount_t		refs; /* console plus one per allocated request */
 	struct console		console;
 	struct work_struct	work;
 	spinlock_t		lock;
@@ -900,28 +902,36 @@ static struct tty_driver *gs_tty_driver;
 
 #ifdef CONFIG_U_SERIAL_CONSOLE
 
+static void gs_console_put(struct gs_console *cons)
+{
+	if (refcount_dec_and_test(&cons->refs))
+		kfree(cons);
+}
+
 static void gs_console_complete_out(struct usb_ep *ep, struct usb_request *req)
 {
 	struct gs_console *cons = req->context;
+	unsigned long flags;
+	int status = req->status;
 
-	switch (req->status) {
-	default:
-		pr_warn("%s: unexpected %s status %d\n",
-			__func__, ep->name, req->status);
-		fallthrough;
-	case 0:
-		/* normal completion */
-		spin_lock(&cons->lock);
-		req->length = 0;
-		schedule_work(&cons->work);
-		spin_unlock(&cons->lock);
-		break;
-	case -ECONNRESET:
-	case -ESHUTDOWN:
-		/* disconnect */
-		pr_vdebug("%s: %s shutdown\n", __func__, ep->name);
-		break;
+	spin_lock_irqsave(&cons->lock, flags);
+	if (cons->req != req) {
+		/* Detached while the UDC owned this request. */
+		spin_unlock_irqrestore(&cons->lock, flags);
+		gs_free_req(ep, req);
+		gs_console_put(cons);
+		return;
 	}
+
+	req->length = 0;
+	if (status != -ECONNRESET && status != -ESHUTDOWN)
+		schedule_work(&cons->work);
+	spin_unlock_irqrestore(&cons->lock, flags);
+
+	/* printk can write back to this same console. */
+	if (status && status != -ECONNRESET && status != -ESHUTDOWN)
+		pr_warn_ratelimited("%s: unexpected %s status %d\n",
+				    __func__, ep->name, status);
 }
 
 static void __gs_console_push(struct gs_console *cons)
@@ -1009,6 +1019,7 @@ static int gs_console_connect(struct gs_port *port)
 	req->length = 0;
 
 	spin_lock(&cons->lock);
+	refcount_inc(&cons->refs);
 	cons->req = req;
 	cons->console.data = ep;
 	spin_unlock(&cons->lock);
@@ -1035,13 +1046,20 @@ static void gs_console_disconnect(struct gs_port *port)
 	ep = cons->console.data;
 	cons->req = NULL;
 
+	/*
+	 * length is nonzero from submission until completion. The IN
+	 * endpoint is disabled by gserial_disconnect(), which gives back
+	 * outstanding requests. Never dequeue an idle request or free one
+	 * while its completion callback can still run.
+	 */
+	if (req && req->length)
+		req = NULL;
 	spin_unlock(&cons->lock);
 
-	if (!req)
-		return;
-
-	usb_ep_dequeue(ep, req);
-	gs_free_req(ep, req);
+	if (req) {
+		gs_free_req(ep, req);
+		gs_console_put(cons);
+	}
 }
 
 static int gs_console_init(struct gs_port *port)
@@ -1062,6 +1080,7 @@ static int gs_console_init(struct gs_port *port)
 	cons->console.flags = CON_PRINTBUFFER;
 	cons->console.index = port->port_num;
 
+	refcount_set(&cons->refs, 1);
 	INIT_WORK(&cons->work, gs_console_work);
 	spin_lock_init(&cons->lock);
 
@@ -1093,14 +1112,13 @@ static void gs_console_exit(struct gs_port *port)
 	unregister_console(&cons->console);
 
 	spin_lock_irq(&port->port_lock);
-	if (cons->req)
-		gs_console_disconnect(port);
+	gs_console_disconnect(port);
+	port->console = NULL;
 	spin_unlock_irq(&port->port_lock);
 
 	cancel_work_sync(&cons->work);
 	kfifo_free(&cons->buf);
-	kfree(cons);
-	port->console = NULL;
+	gs_console_put(cons);
 }
 
 ssize_t gserial_set_console(unsigned char port_num, const char *page, size_t count)

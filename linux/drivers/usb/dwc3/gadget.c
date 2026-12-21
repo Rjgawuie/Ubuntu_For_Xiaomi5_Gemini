@@ -2912,11 +2912,18 @@ static int dwc3_gadget_vbus_draw(struct usb_gadget *g, unsigned int mA)
 	union power_supply_propval	val = {0};
 	int				ret;
 
+	if (dwc->dynamic_usb && mA < 100)
+		dev_info_ratelimited(dwc->dev, "Gadget VBUS draw request: %u mA (%s)\n",
+				     mA, dwc->usb2_phy ? "PHY" : "power supply");
+
 	if (dwc->usb2_phy)
 		return usb_phy_set_power(dwc->usb2_phy, mA);
 
 	if (!dwc->usb_psy)
 		return -EOPNOTSUPP;
+
+	if (dwc->dynamic_usb)
+		return qcom_smbchg_gadget_draw(dwc->usb_psy, mA);
 
 	val.intval = 1000 * mA;
 	ret = power_supply_set_property(dwc->usb_psy, POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &val);

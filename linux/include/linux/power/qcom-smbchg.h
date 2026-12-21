@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _LINUX_POWER_QCOM_SMBCHG_H
+#define _LINUX_POWER_QCOM_SMBCHG_H
+
+#include <linux/power_supply.h>
+
+/* Gemini's data role and VBUS direction are independently selectable. */
+enum smbchg_usb_policy {
+	SMBCHG_USB_AUTO,
+	SMBCHG_USB_INPUT,
+	SMBCHG_USB_UPSTREAM,
+	SMBCHG_USB_SOURCE,
+};
+
+#if IS_REACHABLE(CONFIG_CHARGER_QCOM_SMBCHG)
+int qcom_smbchg_set_policy(struct power_supply *psy, enum smbchg_usb_policy policy);
+int qcom_smbchg_gadget_draw(struct power_supply *psy, unsigned int ma);
+#else
+static inline int qcom_smbchg_set_policy(struct power_supply *psy,
+					 enum smbchg_usb_policy policy)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int qcom_smbchg_gadget_draw(struct power_supply *psy, unsigned int ma)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+#endif

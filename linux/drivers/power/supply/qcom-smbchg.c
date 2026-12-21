@@ -17,6 +17,7 @@
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/power/qcom-smbchg.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/reboot.h>
@@ -26,13 +27,7 @@
 
 #include "qcom-smbchg.h"
 
-/**
- * @brief smbchg_usb_is_present() - Check for USB presence
- *
- * @param chip Pointer to smbchg_chip.
- * @return true if USB present, false otherwise
- */
-static bool smbchg_usb_is_present(struct smbchg_chip *chip)
+static int smbchg_usb_present_status(struct smbchg_chip *chip)
 {
 	u32 value;
 	int ret;
@@ -43,11 +38,13 @@ static bool smbchg_usb_is_present(struct smbchg_chip *chip)
 		dev_err(chip->dev,
 			"Failed to read USB charge path real-time status: %pe\n",
 			ERR_PTR(ret));
-		return false;
+		return ret;
 	}
 
-	if (!(value & USBIN_SRC_DET_BIT) || (value & USBIN_OV_BIT))
-		return false;
+	if (value & USBIN_OV_BIT)
+		return -EOVERFLOW;
+	if (!(value & USBIN_SRC_DET_BIT))
+		return 0;
 
 	ret = regmap_read(chip->regmap,
 			  chip->base + SMBCHG_USB_CHGPTH_INPUT_STS, &value);
@@ -55,10 +52,15 @@ static bool smbchg_usb_is_present(struct smbchg_chip *chip)
 		dev_err(chip->dev,
 			"Failed to read USB charge path input status: %pe\n",
 			ERR_PTR(ret));
-		return false;
+		return ret;
 	}
 
 	return !!(value & (USBIN_9V | USBIN_UNREG | USBIN_LV));
+}
+
+static bool smbchg_usb_is_present(struct smbchg_chip *chip)
+{
+	return smbchg_usb_present_status(chip) > 0;
 }
 
 /**
@@ -376,8 +378,12 @@ static int smbchg_usb_set_ilim(struct smbchg_chip *chip, int current_ua)
 	ret = smbchg_usb_set_ilim_hc(chip, current_ua);
 out:
 	/* Enable USB charge path if a valid current limit has been set */
-	if (ret > 0)
-		smbchg_usb_enable(chip, true);
+	if (ret > 0) {
+		int err = smbchg_usb_enable(chip, true);
+
+		if (err)
+			return err;
+	}
 
 	return ret;
 }
@@ -417,7 +423,7 @@ static int smbchg_usb_aicl_enable(struct smbchg_chip *chip)
 	if (ret) {
 		dev_err(chip->dev, "Failed to set high current mode: %pe\n",
 			ERR_PTR(ret));
-		return IRQ_NONE;
+		return ret;
 	}
 
 	/*
@@ -691,36 +697,43 @@ static bool smbchg_otg_is_present(struct smbchg_chip *chip)
 	return (value & RID_MASK) == 0;
 }
 
-/**
- * @brief smbchg_otg_enable() - Enable OTG regulator
- *
- * @param rdev Pointer to regulator_dev
- * @return 0 on success, -errno on failure
- */
+/* Check both indications: source detection can lag the input voltage. */
+static int smbchg_check_no_vbus(struct smbchg_chip *chip)
+{
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_RT_STS,
+			  &status);
+	if (ret)
+		return ret;
+	if (status & (USBIN_SRC_DET_BIT | USBIN_OV_BIT))
+		return -EBUSY;
+	ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_INPUT_STS,
+			  &status);
+	if (ret)
+		return ret;
+	return status & (USBIN_9V | USBIN_UNREG | USBIN_LV) ? -EBUSY : 0;
+}
+
 static int smbchg_otg_enable(struct regulator_dev *rdev)
 {
 	struct smbchg_chip *chip = rdev_get_drvdata(rdev);
+	unsigned long flags;
 	int ret;
 
 	if (chip->disable_otg_boost)
 		return -EPERM;
 
+	spin_lock_irqsave(&chip->usb_lock, flags);
 	if (chip->dynamic_usb) {
-		u32 status;
-
-		/* Fail closed on source detection, overvoltage or bus errors. */
-		ret = regmap_read(chip->regmap,
-				  chip->base + SMBCHG_USB_CHGPTH_RT_STS, &status);
+		if (chip->usb_policy != SMBCHG_USB_SOURCE || chip->thermal_shutdown) {
+			ret = -EPERM;
+			goto out;
+		}
+		ret = smbchg_check_no_vbus(chip);
 		if (ret)
-			return ret;
-		if (status & (USBIN_SRC_DET_BIT | USBIN_OV_BIT))
-			return -EBUSY;
-		ret = regmap_read(chip->regmap,
-				  chip->base + SMBCHG_USB_CHGPTH_INPUT_STS, &status);
-		if (ret)
-			return ret;
-		if (status & (USBIN_9V | USBIN_UNREG | USBIN_LV))
-			return -EBUSY;
+			goto out;
 	}
 
 	dev_dbg(chip->dev, "Enabling OTG VBUS regulator");
@@ -732,6 +745,8 @@ static int smbchg_otg_enable(struct regulator_dev *rdev)
 		dev_err(chip->dev, "Failed to enable OTG regulator: %pe\n",
 			ERR_PTR(ret));
 
+out:
+	spin_unlock_irqrestore(&chip->usb_lock, flags);
 	return ret;
 }
 
@@ -774,8 +789,10 @@ static int smbchg_otg_is_enabled(struct regulator_dev *rdev)
 
 	ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_CMD_CHG,
 			  &value);
-	if (ret)
+	if (ret) {
 		dev_err(chip->dev, "Failed to read OTG regulator status\n");
+		return ret;
+	}
 
 	return !!(value & OTG_EN_BIT);
 }
@@ -832,7 +849,7 @@ static void smbchg_extcon_update(struct smbchg_chip *chip)
 	enum power_supply_usb_type usb_type = smbchg_usb_get_type(chip);
 	bool usb_present = smbchg_usb_is_present(chip);
 	bool otg_present = smbchg_otg_is_present(chip);
-	int otg_vbus_present = smbchg_otg_is_enabled(chip->otg_reg);
+	int otg_vbus_present = smbchg_otg_is_enabled(chip->otg_reg) > 0;
 
 	extcon_set_state(chip->edev, EXTCON_USB, usb_present);
 	extcon_set_state(chip->edev, EXTCON_USB_HOST, otg_present);
@@ -951,44 +968,78 @@ static irqreturn_t smbchg_handle_batt_presence(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static int smbchg_get_health(struct smbchg_chip *chip);
+
+/* Called under usb_lock. USBIN may be armed before VBUS is plugged in. */
+static int smbchg_arm_input(struct smbchg_chip *chip)
+{
+	unsigned int status;
+	int ret;
+
+	if (chip->thermal_shutdown || chip->usb_policy == SMBCHG_USB_SOURCE)
+		return -EPERM;
+	ret = regmap_read(chip->regmap, chip->base + SMBCHG_BAT_IF_CMD_CHG, &status);
+	if (ret)
+		return ret;
+	if (status & OTG_EN_BIT)
+		return -EBUSY;
+	ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_RT_STS,
+			  &status);
+	if (ret)
+		return ret;
+	if ((status & USBIN_OV_BIT) ||
+	    smbchg_get_health(chip) != POWER_SUPPLY_HEALTH_GOOD)
+		return -EAGAIN;
+
+	return smbchg_usb_enable(chip, true);
+}
+
+static bool smbchg_independent_input(struct smbchg_chip *chip)
+{
+	return chip->usb_policy == SMBCHG_USB_INPUT ||
+	       (chip->usb_policy == SMBCHG_USB_UPSTREAM &&
+		smbchg_usb_get_type(chip) == POWER_SUPPLY_USB_TYPE_DCP);
+}
+
+/* Start an unconfigured cable at the USB 2.0 minimum, never a stale DCP limit. */
+static int smbchg_arm_default_input(struct smbchg_chip *chip)
+{
+	int ret = smbchg_usb_set_ilim_lc(chip, smbchg_lc_ilim_options[0]);
+
+	return ret < 0 ? ret : smbchg_arm_input(chip);
+}
+
 static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 {
 	struct smbchg_chip *chip = data;
-	bool usb_present;
 	enum power_supply_usb_type usb_type;
-	int ret;
+	unsigned long flags;
+	int present, ret = 0;
 
-	usb_present = smbchg_usb_is_present(chip);
-	dev_dbg(chip->dev, "USB %spresent\n", usb_present ? "" : "not ");
-
+	spin_lock_irqsave(&chip->usb_lock, flags);
+	present = smbchg_usb_present_status(chip);
 	usb_type = smbchg_usb_get_type(chip);
+	dev_dbg(chip->dev, "USBIN present=%d type=%d policy=%d\n",
+		present, usb_type, chip->usb_policy);
 
-	/*
-	 * Prepare for running AICL to find a suitable input current
-	 * limit if connected to a DCP or a CDP
-	 */
-	if (usb_present && (usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
-			    usb_type == POWER_SUPPLY_USB_TYPE_CDP)) {
-		/*
-		 * Enable AICL to find a suitable current limit for the
-		 * newly plugged into port.
-		 */
-		ret = smbchg_usb_aicl_enable(chip);
-		if (ret) {
-			dev_err(chip->dev, "Failed to enable AICL: %pe\n",
-				ERR_PTR(ret));
-			return IRQ_NONE;
-		}
-
-		/* Enable USB charge path to make AICL run and start charging */
-		ret = smbchg_usb_enable(chip, true);
-		if (ret) {
-			dev_err(chip->dev,
-				"Failed to enable USB charge path: %pe\n",
-				ERR_PTR(ret));
-			return IRQ_NONE;
+	if (present < 0) {
+		ret = present;
+	} else if (chip->usb_policy != SMBCHG_USB_SOURCE && !chip->thermal_shutdown) {
+		if (present && (usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
+				usb_type == POWER_SUPPLY_USB_TYPE_CDP)) {
+			ret = smbchg_usb_aicl_enable(chip);
+			if (!ret)
+				ret = chip->dynamic_usb ? smbchg_arm_input(chip) :
+				      smbchg_usb_enable(chip, true);
+		} else if (chip->usb_policy == SMBCHG_USB_INPUT ||
+			   (!present && chip->usb_policy == SMBCHG_USB_UPSTREAM)) {
+			/* Includes an SDP adapter and a power cycle without a CC event. */
+			ret = smbchg_arm_default_input(chip);
 		}
 	}
+	spin_unlock_irqrestore(&chip->usb_lock, flags);
+	if (ret)
+		dev_warn_ratelimited(chip->dev, "USBIN source event: %d\n", ret);
 
 	smbchg_extcon_update(chip);
 	power_supply_changed(chip->usb_psy);
@@ -1069,14 +1120,13 @@ static irqreturn_t smbchg_handle_aicl_done(int irq, void *data)
 {
 	struct smbchg_chip *chip = data;
 	int ilim;
-	int ret;
 
 	dev_dbg(chip->dev, "AICL done");
 
 	ilim = smbchg_usb_get_ilim(chip);
 	if (ilim < 0)
 		dev_warn(chip->dev, "Failed to read AICL result: %pe\n",
-			 ERR_PTR(ret));
+			 ERR_PTR(ilim));
 	else
 		dev_dbg(chip->dev, "AICL result: %uuA", ilim);
 
@@ -1091,8 +1141,11 @@ static irqreturn_t smbchg_handle_temp_shutdown(int irq, void *data)
 
 	hw_protection_shutdown("Charger thermal emergency", 100);
 
+	spin_lock_irq(&chip->usb_lock);
+	chip->thermal_shutdown = true;
 	smbchg_charging_enable(chip, false);
 	smbchg_usb_enable(chip, false);
+	spin_unlock_irq(&chip->usb_lock);
 
 	power_supply_changed(chip->usb_psy);
 
@@ -1315,11 +1368,18 @@ static int smbchg_set_property(struct power_supply *psy,
 			       const union power_supply_propval *val)
 {
 	struct smbchg_chip *chip = power_supply_get_drvdata(psy);
+	unsigned long flags;
 	int ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		ret = smbchg_usb_enable(chip, val->intval);
+		dev_dbg(chip->dev, "USBIN online=%d task=%s\n", val->intval, current->comm);
+		spin_lock_irqsave(&chip->usb_lock, flags);
+		if (val->intval && chip->dynamic_usb)
+			ret = smbchg_arm_input(chip);
+		else
+			ret = smbchg_usb_enable(chip, val->intval);
+		spin_unlock_irqrestore(&chip->usb_lock, flags);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		/*
@@ -1333,7 +1393,13 @@ static int smbchg_set_property(struct power_supply *psy,
 		ret = smbchg_charging_set_ilim(chip, val->intval);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		ret = smbchg_usb_set_ilim(chip, val->intval);
+		dev_dbg(chip->dev, "USBIN limit=%d uA task=%s\n", val->intval, current->comm);
+		spin_lock_irqsave(&chip->usb_lock, flags);
+		if (chip->usb_policy == SMBCHG_USB_SOURCE || chip->thermal_shutdown)
+			ret = -EBUSY;
+		else
+			ret = smbchg_usb_set_ilim(chip, val->intval);
+		spin_unlock_irqrestore(&chip->usb_lock, flags);
 		if (ret > 0)
 			ret = 0;
 		break;
@@ -1389,6 +1455,92 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
 	.set_property = smbchg_set_property,
 	.property_is_writeable = smbchg_property_is_writeable
 };
+
+/*
+ * The SPMI regmap is fast_io. Serialize policy changes, source interrupts
+ * and gadget callbacks (which can run in atomic context) on the same lock.
+ */
+int qcom_smbchg_set_policy(struct power_supply *psy, enum smbchg_usb_policy policy)
+{
+	struct smbchg_chip *chip;
+	enum smbchg_usb_policy old;
+	unsigned long flags;
+	unsigned int cmd;
+	int ret = 0;
+
+	if (!psy || psy->desc != &smbchg_usb_psy_desc)
+		return -ENODEV;
+	chip = power_supply_get_drvdata(psy);
+	if (!chip->dynamic_usb)
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&chip->usb_lock, flags);
+	old = chip->usb_policy;
+	if (policy == SMBCHG_USB_SOURCE) {
+		if (old == policy)
+			goto out;
+		/* Reject an existing supply without interrupting its input. */
+		ret = smbchg_check_no_vbus(chip);
+		if (ret)
+			goto out;
+		ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_CMD_IL,
+				  &cmd);
+		if (ret)
+			goto out;
+		chip->restore_input = !(cmd & USBIN_SUSPEND_BIT);
+		ret = smbchg_usb_enable(chip, false);
+		if (ret)
+			goto out;
+		ret = smbchg_check_no_vbus(chip);
+		if (ret) {
+			if (chip->restore_input && smbchg_arm_input(chip))
+				dev_warn(chip->dev, "USBIN rollback failed\n");
+			goto out;
+		}
+		chip->usb_policy = policy;
+	} else {
+		chip->usb_policy = policy;
+		if (policy == SMBCHG_USB_AUTO) {
+			if (old == SMBCHG_USB_SOURCE && chip->restore_input)
+				ret = smbchg_arm_input(chip);
+		} else {
+			int present = smbchg_usb_present_status(chip);
+
+			if (present < 0)
+				ret = present;
+			else if (!present)
+				ret = smbchg_arm_default_input(chip);
+			else if (smbchg_independent_input(chip))
+				ret = smbchg_arm_input(chip);
+		}
+	}
+out:
+	spin_unlock_irqrestore(&chip->usb_lock, flags);
+	dev_dbg(chip->dev, "USBIN policy %d -> %d result=%d\n", old, policy, ret);
+	if (!ret)
+		power_supply_changed(psy);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_smbchg_set_policy);
+
+int qcom_smbchg_gadget_draw(struct power_supply *psy, unsigned int ma)
+{
+	struct smbchg_chip *chip;
+	unsigned long flags;
+	int ret = 0;
+
+	if (!psy || psy->desc != &smbchg_usb_psy_desc)
+		return -ENODEV;
+	chip = power_supply_get_drvdata(psy);
+	spin_lock_irqsave(&chip->usb_lock, flags);
+	/* Never let gadget traffic compete with boost or an independent input. */
+	if (!chip->thermal_shutdown && chip->usb_policy != SMBCHG_USB_SOURCE &&
+	    !smbchg_independent_input(chip))
+		ret = smbchg_usb_set_ilim(chip, ma * 1000);
+	spin_unlock_irqrestore(&chip->usb_lock, flags);
+	return ret < 0 ? ret : 0;
+}
+EXPORT_SYMBOL_GPL(qcom_smbchg_gadget_draw);
 
 /**
  * @brief smbchg_init() - Main initialization routine
@@ -1545,7 +1697,7 @@ static int smbchg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	spin_lock_init(&chip->sec_access_lock);
+	spin_lock_init(&chip->usb_lock);
 	INIT_WORK(&chip->otg_reset_work, smbchg_otg_reset_worker);
 
 	/* Clear any boost left enabled by firmware before registering supplies. */

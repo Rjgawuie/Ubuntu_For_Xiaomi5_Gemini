@@ -32,6 +32,7 @@
 #include <linux/phy/phy.h>
 
 #include <linux/power_supply.h>
+#include <linux/power/qcom-smbchg.h>
 
 #define DWC3_MSG_MAX	500
 

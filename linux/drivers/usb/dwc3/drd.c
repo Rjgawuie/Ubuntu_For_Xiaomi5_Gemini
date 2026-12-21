@@ -625,7 +625,8 @@ int dwc3_drd_init(struct dwc3 *dwc)
 
 	dwc->dynamic_usb = device_property_read_bool(dwc->dev, "xiaomi,dynamic-usb-role");
 	if (dwc->dynamic_usb &&
-	    (!ROLE_SWITCH || !IS_REACHABLE(CONFIG_USB_DWC3_QCOM) || !dwc->edev ||
+	    (!ROLE_SWITCH || !IS_REACHABLE(CONFIG_USB_DWC3_QCOM) ||
+	     !IS_REACHABLE(CONFIG_CHARGER_QCOM_SMBCHG) || !dwc->edev ||
 	     !of_device_is_compatible(dwc->dev->parent->of_node, "qcom,msm8996-dwc3") ||
 	     !device_property_read_bool(dwc->dev->parent, "xiaomi,dynamic-usb-role")))
 		return -EINVAL;
@@ -697,8 +698,12 @@ void dwc3_drd_exit(struct dwc3 *dwc)
 					   &dwc->edev_nb);
 
 	cancel_work_sync(&dwc->drd_work);
-	if (dwc->dynamic_usb && dwc3_set_vbus(dwc, false))
-		dev_err(dwc->dev, "Failed to disable OTG boost on exit\n");
+	if (dwc->dynamic_usb) {
+		if (dwc3_set_vbus(dwc, false))
+			dev_err(dwc->dev, "Failed to disable OTG boost on exit\n");
+		else
+			qcom_smbchg_set_policy(dwc->usb_psy, SMBCHG_USB_AUTO);
+	}
 
 	/* debug user might have changed role, clean based on current role */
 	switch (dwc->current_dr_role) {

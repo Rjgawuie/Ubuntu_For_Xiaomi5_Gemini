@@ -247,7 +247,10 @@ struct smbchg_chip {
 
 	struct extcon_dev *edev;
 
-	spinlock_t sec_access_lock;
+	spinlock_t usb_lock;
+	enum smbchg_usb_policy usb_policy;
+	bool restore_input;
+	bool thermal_shutdown;
 	struct work_struct otg_reset_work;
 	bool disable_otg_boost;
 	bool dynamic_usb;
