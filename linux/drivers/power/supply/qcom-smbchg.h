@@ -127,6 +127,10 @@
 #define AICL_STS_BIT			BIT(5)
 #define AICL_SUSP_BIT			BIT(6)
 
+/* USB_CHGPTH_ICL_STS_2 bits */
+#define ICL_MODE_MASK			GENMASK(5, 4)
+#define ICL_MODE_HIGH_CURRENT		0
+
 /* USB_CHGPTH_CFG bits */
 #define USB51AC_CTRL			BIT(1)
 #define USB51_COMMAND_POL		BIT(2)
@@ -248,6 +252,12 @@ struct smbchg_chip {
 	struct extcon_dev *edev;
 
 	spinlock_t usb_lock;
+	/* Protected by usb_lock. Manual requests belong to one SDP connection. */
+	bool manual_icl;
+	int manual_ua;
+	bool hc_saved;
+	u8 saved_il_cfg;
+	u8 saved_aicl;
 	enum smbchg_usb_policy usb_policy;
 	bool restore_input;
 	bool thermal_shutdown;

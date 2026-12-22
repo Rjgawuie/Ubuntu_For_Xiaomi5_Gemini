@@ -328,8 +328,10 @@ int dwc3_apply_port_mode(struct dwc3 *dwc, enum dwc3_port_mode mode)
 	if (ret)
 		dev_warn_ratelimited(dwc->dev, "USBIN input deferred: %d\n", ret);
 
+	qcom_smbchg_trace_role(dwc->usb_psy, "role-before", mode);
 	ret = dwc3_change_role(dwc, host ? DWC3_GCTL_PRTCAP_HOST :
 			       DWC3_GCTL_PRTCAP_DEVICE, source);
+	qcom_smbchg_trace_role(dwc->usb_psy, ret ? "role-failed" : "role-after", mode);
 	if (!ret) {
 		dwc->port_mode = mode;
 		return 0;

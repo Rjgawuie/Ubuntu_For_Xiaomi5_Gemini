@@ -13,9 +13,11 @@ enum smbchg_usb_policy {
 };
 
 #if IS_REACHABLE(CONFIG_CHARGER_QCOM_SMBCHG)
+void qcom_smbchg_trace_role(struct power_supply *psy, const char *event, int mode);
 int qcom_smbchg_set_policy(struct power_supply *psy, enum smbchg_usb_policy policy);
 int qcom_smbchg_gadget_draw(struct power_supply *psy, unsigned int ma);
 #else
+static inline void qcom_smbchg_trace_role(struct power_supply *psy, const char *event, int mode) {}
 static inline int qcom_smbchg_set_policy(struct power_supply *psy,
 					 enum smbchg_usb_policy policy)
 {
