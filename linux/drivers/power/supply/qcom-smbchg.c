@@ -301,6 +301,7 @@ static int smbchg_restore_hc(struct smbchg_chip *chip)
 /**
  * @brief smbchg_usb_set_ilim_lc() - Set USB input current limit using
  * low current mode
+ * @param override Force LC even when the ID pin selects high current
  *
  * @param chip       Pointer to smbchg_chip
  * @param current_ua Target current limit in microamperes
@@ -314,7 +315,8 @@ static int smbchg_restore_hc(struct smbchg_chip *chip)
  * - 900mA (USB 3.0 full SDP current)
  * This mode is most suitable for use with SDPs.
  */
-static int __smbchg_usb_set_ilim_lc(struct smbchg_chip *chip, int current_ua)
+static int __smbchg_usb_set_ilim_lc(struct smbchg_chip *chip, int current_ua,
+				    bool override)
 {
 	bool usb_3;
 	bool full_current;
@@ -348,14 +350,14 @@ static int __smbchg_usb_set_ilim_lc(struct smbchg_chip *chip, int current_ua)
 				 USB51_MODE_BIT | USBIN_MODE_HC_BIT |
 				 (chip->dynamic_usb ? ICL_OVERRIDE_BIT : 0),
 				 (full_current ? USB51_MODE_BIT : 0) |
-				 (chip->manual_icl || chip->hc_saved ? ICL_OVERRIDE_BIT : 0));
+				 (override || chip->hc_saved ? ICL_OVERRIDE_BIT : 0));
 	if (ret)
 		return ret;
 	if (chip->hc_saved) {
 		ret = smbchg_restore_hc(chip);
 		if (ret)
 			return ret;
-		if (!chip->manual_icl) {
+		if (!override) {
 			ret = regmap_update_bits(chip->regmap,
 					chip->base + SMBCHG_USB_CHGPTH_CMD_IL,
 					ICL_OVERRIDE_BIT, 0);
@@ -371,12 +373,13 @@ static int __smbchg_usb_set_ilim_lc(struct smbchg_chip *chip, int current_ua)
 	return smbchg_lc_ilim_options[ilim_mask];
 }
 
-static int smbchg_usb_set_ilim_lc(struct smbchg_chip *chip, int current_ua)
+static int smbchg_usb_set_ilim_lc(struct smbchg_chip *chip, int current_ua,
+				  bool override)
 {
 	int ret;
 
 	smbchg_trace_icl(chip, "lc-before-uA", current_ua);
-	ret = __smbchg_usb_set_ilim_lc(chip, current_ua);
+	ret = __smbchg_usb_set_ilim_lc(chip, current_ua, override);
 	smbchg_trace_icl(chip, "lc-after-result", ret);
 	return ret;
 }
@@ -503,7 +506,7 @@ static int smbchg_usb_set_ilim(struct smbchg_chip *chip, int current_ua)
 	 */
 	for (i = 0; i < ARRAY_SIZE(smbchg_lc_ilim_options); ++i) {
 		if (current_ua == smbchg_lc_ilim_options[i]) {
-			ret = smbchg_usb_set_ilim_lc(chip, current_ua);
+			ret = smbchg_usb_set_ilim_lc(chip, current_ua, false);
 			goto out;
 		}
 	}
@@ -513,7 +516,7 @@ static int smbchg_usb_set_ilim(struct smbchg_chip *chip, int current_ua)
 	 * for HC mode.
 	 */
 	if (current_ua < chip->data->ilim_table[0]) {
-		ret = smbchg_usb_set_ilim_lc(chip, current_ua);
+		ret = smbchg_usb_set_ilim_lc(chip, current_ua, false);
 		goto out;
 	}
 
@@ -1151,8 +1154,21 @@ static int smbchg_arm_input(struct smbchg_chip *chip)
 	return smbchg_usb_enable(chip, true);
 }
 
-/* usb_lock serializes sysfs, policy transitions and the source IRQ. */
-static int smbchg_leave_manual(struct smbchg_chip *chip)
+/*
+ * An already grounded ID can select HC even with CMD.HC clear. Force
+ * USB 2.0 full-current LC for an independently powered SDP in either order.
+ */
+static int smbchg_set_default_lc(struct smbchg_chip *chip, bool sdp)
+{
+	int ua = smbchg_lc_ilim_options[sdp ? LC_ILIM_FULL_CURRENT_BIT : 0];
+	int ret = smbchg_usb_set_ilim_lc(chip, ua, sdp);
+
+	if (ret < 0)
+		smbchg_usb_enable(chip, false);
+	return ret < 0 ? ret : 0;
+}
+
+static int smbchg_leave_manual(struct smbchg_chip *chip, bool sdp)
 {
 	int ret;
 
@@ -1160,11 +1176,10 @@ static int smbchg_leave_manual(struct smbchg_chip *chip)
 		return 0;
 	chip->manual_icl = false;
 	chip->manual_ua = 0;
-	ret = smbchg_usb_set_ilim_lc(chip, smbchg_lc_ilim_options[0]);
+	ret = smbchg_set_default_lc(chip, sdp);
 	if (ret < 0) {
 		/* Keep recovery retryable, but never replay the old current. */
 		chip->manual_icl = true;
-		smbchg_usb_enable(chip, false);
 		return ret;
 	}
 	return 0;
@@ -1196,7 +1211,7 @@ static int smbchg_manual_limit(struct smbchg_chip *chip, int ua)
 
 	chip->manual_icl = true;
 	if (ua < chip->data->ilim_table[0]) {
-		ret = smbchg_usb_set_ilim_lc(chip, ua);
+		ret = smbchg_usb_set_ilim_lc(chip, ua, true);
 	} else {
 		/* Even 500/900 mA use HC here, independently of the USB ID. */
 		ret = smbchg_usb_set_ilim_hc(chip, ua);
@@ -1210,21 +1225,23 @@ static int smbchg_manual_limit(struct smbchg_chip *chip, int ua)
 
 	/* A partial register update must not leave an unbounded input. */
 	smbchg_usb_enable(chip, false);
-	smbchg_leave_manual(chip);
+	smbchg_leave_manual(chip, false);
 	return ret;
 }
 
 static bool smbchg_independent_input(struct smbchg_chip *chip)
 {
 	return chip->usb_policy == SMBCHG_USB_INPUT ||
+	       (chip->usb_policy == SMBCHG_USB_AUTO_INPUT &&
+		smbchg_usb_get_type(chip) == POWER_SUPPLY_USB_TYPE_SDP) ||
 	       (chip->usb_policy == SMBCHG_USB_UPSTREAM &&
 		smbchg_usb_get_type(chip) == POWER_SUPPLY_USB_TYPE_DCP);
 }
 
-/* Start an unconfigured cable at the USB 2.0 minimum, never a stale DCP limit. */
-static int smbchg_arm_default_input(struct smbchg_chip *chip)
+/* Keep an absent or unidentified cable at the USB 2.0 minimum. */
+static int smbchg_arm_default_input(struct smbchg_chip *chip, bool sdp)
 {
-	int ret = smbchg_usb_set_ilim_lc(chip, smbchg_lc_ilim_options[0]);
+	int ret = smbchg_set_default_lc(chip, sdp);
 
 	return ret < 0 ? ret : smbchg_arm_input(chip);
 }
@@ -1248,7 +1265,7 @@ static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 			ret = smbchg_manual_limit(chip, chip->manual_ua);
 			goto out;
 		}
-		ret = smbchg_leave_manual(chip);
+		ret = smbchg_leave_manual(chip, false);
 		if (ret)
 			goto out;
 	}
@@ -1263,9 +1280,10 @@ static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 				ret = chip->dynamic_usb ? smbchg_arm_input(chip) :
 				      smbchg_usb_enable(chip, true);
 		} else if (chip->usb_policy == SMBCHG_USB_INPUT ||
+			   chip->usb_policy == SMBCHG_USB_AUTO_INPUT ||
 			   (!present && chip->usb_policy == SMBCHG_USB_UPSTREAM)) {
-			/* Includes an SDP adapter and a power cycle without a CC event. */
-			ret = smbchg_arm_default_input(chip);
+			ret = smbchg_arm_default_input(chip,
+					present && usb_type == POWER_SUPPLY_USB_TYPE_SDP);
 		}
 	}
 out:
@@ -1401,7 +1419,7 @@ static irqreturn_t smbchg_handle_temp_shutdown(int irq, void *data)
 	chip->thermal_shutdown = true;
 	smbchg_charging_enable(chip, false);
 	smbchg_usb_enable(chip, false);
-	smbchg_leave_manual(chip);
+	smbchg_leave_manual(chip, false);
 	spin_unlock_irq(&chip->usb_lock);
 
 	power_supply_changed(chip->usb_psy);
@@ -1713,11 +1731,13 @@ static ssize_t input_current_mode_store(struct device *dev,
 	if (manual && !chip->manual_icl)
 		ret = smbchg_manual_limit(chip, smbchg_lc_ilim_options[0]);
 	else if (!manual && chip->manual_icl) {
-		ret = smbchg_leave_manual(chip);
+		int present = smbchg_usb_present_status(chip);
+
+		ret = smbchg_leave_manual(chip, present == 1 &&
+				chip->usb_policy == SMBCHG_USB_INPUT &&
+				smbchg_usb_get_type(chip) == POWER_SUPPLY_USB_TYPE_SDP);
 		if (!ret)
-			ret = smbchg_usb_present_status(chip);
-		if (ret > 0)
-			ret = smbchg_arm_input(chip);
+			ret = present > 0 ? smbchg_arm_input(chip) : present;
 	}
 	spin_unlock_irq(&chip->usb_lock);
 	if (ret)
@@ -1882,7 +1902,10 @@ int qcom_smbchg_set_policy(struct power_supply *psy, enum smbchg_usb_policy poli
 		ret = smbchg_check_no_vbus(chip);
 		if (ret)
 			goto out;
-		ret = smbchg_leave_manual(chip);
+		if (chip->manual_icl)
+			ret = smbchg_leave_manual(chip, false);
+		else if (old == SMBCHG_USB_INPUT || old == SMBCHG_USB_AUTO_INPUT)
+			ret = smbchg_set_default_lc(chip, false);
 		if (ret)
 			goto out;
 		ret = regmap_read(chip->regmap, chip->base + SMBCHG_USB_CHGPTH_CMD_IL,
@@ -1902,29 +1925,42 @@ int qcom_smbchg_set_policy(struct power_supply *psy, enum smbchg_usb_policy poli
 		chip->usb_policy = policy;
 	} else {
 		bool resume = chip->manual_icl && !chip->manual_ua;
+		bool independent = policy == SMBCHG_USB_INPUT ||
+				   policy == SMBCHG_USB_AUTO_INPUT;
+		int present = smbchg_usb_present_status(chip);
+		bool sdp = present == 1 &&
+			   smbchg_usb_get_type(chip) == POWER_SUPPLY_USB_TYPE_SDP;
+		bool force_lc = independent && sdp;
 
+		if (chip->manual_icl && policy == SMBCHG_USB_INPUT && sdp)
+			goto out;
+		chip->usb_policy = policy;
 		if (chip->manual_icl) {
-			if (policy == SMBCHG_USB_INPUT &&
-			    smbchg_usb_present_status(chip) == 1 &&
-			    smbchg_usb_get_type(chip) == POWER_SUPPLY_USB_TYPE_SDP)
-				goto out;
-			ret = smbchg_leave_manual(chip);
+			ret = smbchg_leave_manual(chip, force_lc);
 			if (ret)
 				goto out;
+			if (force_lc) {
+				ret = smbchg_arm_input(chip);
+				goto out;
+			}
 		}
-		chip->usb_policy = policy;
-		if (policy == SMBCHG_USB_AUTO) {
+		if (present < 0) {
+			ret = present;
+		} else if (force_lc) {
+			ret = smbchg_arm_default_input(chip, true);
+		} else if (!independent && (sdp || !present) &&
+			   (old == SMBCHG_USB_INPUT || old == SMBCHG_USB_AUTO_INPUT)) {
+			/* Release the independent SDP override before gadget enumeration. */
+			ret = smbchg_set_default_lc(chip, false);
+			if (!ret && (!present || resume))
+				ret = smbchg_arm_input(chip);
+		} else if (policy == SMBCHG_USB_AUTO || policy == SMBCHG_USB_AUTO_INPUT) {
 			if (resume || (old == SMBCHG_USB_SOURCE && chip->restore_input))
 				ret = smbchg_arm_input(chip);
-		} else {
-			int present = smbchg_usb_present_status(chip);
-
-			if (present < 0)
-				ret = present;
-			else if (!present)
-				ret = smbchg_arm_default_input(chip);
-			else if (smbchg_independent_input(chip))
-				ret = smbchg_arm_input(chip);
+		} else if (!present) {
+			ret = smbchg_arm_default_input(chip, false);
+		} else if (smbchg_independent_input(chip)) {
+			ret = smbchg_arm_input(chip);
 		}
 	}
 out:
@@ -2242,7 +2278,7 @@ static int smbchg_remove(struct platform_device *pdev)
 
 	spin_lock_irq(&chip->usb_lock);
 	smbchg_usb_enable(chip, false);
-	smbchg_leave_manual(chip);
+	smbchg_leave_manual(chip, false);
 	smbchg_charging_enable(chip, false);
 	spin_unlock_irq(&chip->usb_lock);
 

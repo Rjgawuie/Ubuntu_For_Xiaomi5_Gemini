@@ -10,6 +10,8 @@ enum smbchg_usb_policy {
 	SMBCHG_USB_INPUT,
 	SMBCHG_USB_UPSTREAM,
 	SMBCHG_USB_SOURCE,
+	/* Automatic data role, no upstream USB host reported by the CC controller. */
+	SMBCHG_USB_AUTO_INPUT,
 };
 
 #if IS_REACHABLE(CONFIG_CHARGER_QCOM_SMBCHG)

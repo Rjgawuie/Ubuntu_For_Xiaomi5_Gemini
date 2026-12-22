@@ -290,11 +290,12 @@ out:
 static enum smbchg_usb_policy dwc3_input_policy(struct dwc3 *dwc,
 					       enum dwc3_port_mode mode)
 {
-	if (mode == DWC3_PORT_AUTO)
-		return SMBCHG_USB_AUTO;
+	int upstream = extcon_get_state(dwc->edev, EXTCON_USB);
 
-	/* A real upstream USB host still owns the gadget current budget. */
-	if (extcon_get_state(dwc->edev, EXTCON_USB) != 0)
+	/* Leave the gadget in control on an upstream connection or read error. */
+	if (mode == DWC3_PORT_AUTO)
+		return upstream ? SMBCHG_USB_AUTO : SMBCHG_USB_AUTO_INPUT;
+	if (upstream)
 		return SMBCHG_USB_UPSTREAM;
 	return SMBCHG_USB_INPUT;
 }
