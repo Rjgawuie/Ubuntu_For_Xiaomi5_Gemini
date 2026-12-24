@@ -71,23 +71,13 @@ make \
   -j"$(nproc)" \
   Image.gz \
   qcom/msm8996-xiaomi-gemini.dtb \
-  qcom/msm8996-xiaomi-gemini-lgd-td4322.dtb \
-  qcom/msm8996-xiaomi-gemini-lgd-td4322-powered-host.dtb \
-  qcom/msm8996-xiaomi-gemini-lgd-td4322-dynamic.dtb
+  qcom/msm8996-xiaomi-gemini-lgd-td4322.dtb
 ```
 
 生成 Debian 软件包：
 
 ```bash
 make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$CC" -j"$(nproc)" bindeb-pkg
-```
-
-```bash
-cp ./arch/arm64/boot/Image.gz ~/Ubuntu_For_Xiaomi5_Gemini/boot/Image.gz
-cp ./arch/arm64/boot/dts/qcom/msm8996-xiaomi-gemini.dtb ~/Ubuntu_For_Xiaomi5_Gemini/boot/jdi.dtb
-cp ./arch/arm64/boot/dts/qcom/msm8996-xiaomi-gemini-lgd-td4322.dtb ~/Ubuntu_For_Xiaomi5_Gemini/boot/lgd.dtb
-rm ~/Ubuntu_For_Xiaomi5_Gemini/linux-libc*
-rm ~/Ubuntu_For_Xiaomi5_Gemini/linux-upstream*
 ```
 
 ---
@@ -214,7 +204,7 @@ sudo cp ~/Ubuntu_For_Xiaomi5_Gemini/linux-headers-*.deb ~/chroot/tmp/
 进入 chroot：
 
 ```bash
-sudo chroot "~/chroot"
+sudo chroot ~/chroot
 ```
 
 安装内核：
@@ -345,41 +335,10 @@ cd ~/Ubuntu_For_Xiaomi5_Gemini/boot
 cp ~/chroot/boot/initrd* ~/Ubuntu_For_Xiaomi5_Gemini/boot/initrd.img
 ```
 
-```bash
-cat Image.gz jdi.dtb > kernel-dtb-jdi
-cat Image.gz lgd.dtb > kernel-dtb-lgd
-```
-
 生成 boot ：
 
 ```bash
-ROOT_UUID="$(cat ~/Ubuntu_For_Xiaomi5_Gemini/boot/rootfs-uuid.txt)"
-
-python3 ./mkbootimg/mkbootimg.py \
-  --header_version 0 \
-  --base 0x80000000 \
-  --kernel_offset 0x00008000 \
-  --ramdisk_offset 0x01000000 \
-  --tags_offset 0x00000100 \
-  --pagesize 4096 \
-  --second_offset 0x00f00000 \
-  --ramdisk initrd.img \
-  --cmdline "console=tty0 root=UUID=$ROOT_UUID rw loglevel=3 splash" \
-  --kernel kernel-dtb-jdi \
-  --output boot-jdi.img
-
-python3 ./mkbootimg/mkbootimg.py \
-  --header_version 0 \
-  --base 0x80000000 \
-  --kernel_offset 0x00008000 \
-  --ramdisk_offset 0x01000000 \
-  --tags_offset 0x00000100 \
-  --pagesize 4096 \
-  --second_offset 0x00f00000 \
-  --ramdisk initrd.img \
-  --cmdline "console=tty0 root=UUID=$ROOT_UUID rw loglevel=3 splash isolcpus=1 nohz_full=1 rcu_nocbs=1" \
-  --kernel kernel-dtb-lgd \
-  --output boot-lgd.img
+./build_boot.sh
 ```
 
 ---
