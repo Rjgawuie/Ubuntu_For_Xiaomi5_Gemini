@@ -15,7 +15,7 @@ mv ./initrd.bak ./initrd.img
 
 cp ../linux/arch/arm64/boot/Image.gz ./Image.gz
 cp ../linux/arch/arm64/boot/dts/qcom/msm8996-xiaomi-gemini.dtb ./jdi.dtb
-cp ../linux/arch/arm64/boot/dts/qcom/msm8996-xiaomi-gemini-lgd-td4322-dynamic.dtb ./lgd.dtb
+cp ../linux/arch/arm64/boot/dts/qcom/msm8996-xiaomi-gemini-lgd-td4322.dtb ./lgd.dtb
 
 cat Image.gz jdi.dtb > kernel-dtb-jdi
 cat Image.gz lgd.dtb > kernel-dtb-lgd
@@ -45,6 +45,6 @@ python3 ./mkbootimg/mkbootimg.py \
   --pagesize 4096 \
   --second_offset 0x00f00000 \
   --ramdisk initrd.img \
-  --cmdline "console=tty0 root=UUID=$ROOT_UUID rw loglevel=3 splash isolcpus=1 nohz_full=1 rcu_nocbs=1" \
+  --cmdline "console=tty0 root=UUID=$ROOT_UUID rw loglevel=3 splash" \
   --kernel kernel-dtb-lgd \
   --output boot-lgd.img

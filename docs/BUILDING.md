@@ -71,7 +71,9 @@ make \
   -j"$(nproc)" \
   Image.gz \
   qcom/msm8996-xiaomi-gemini.dtb \
-  qcom/msm8996-xiaomi-gemini-lgd-td4322.dtb
+  qcom/msm8996-xiaomi-gemini-lgd-td4322.dtb \
+  qcom/msm8996-xiaomi-gemini-lgd-td4322-powered-host.dtb \
+  qcom/msm8996-xiaomi-gemini-lgd-td4322-dynamic.dtb
 ```
 
 生成 Debian 软件包：

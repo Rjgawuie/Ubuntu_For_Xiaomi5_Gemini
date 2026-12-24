@@ -143,6 +143,20 @@
 	};
 };
 
+&usb3 {
+	/delete-property/ extcon;
+	xiaomi,dynamic-usb-role;
+};
+
+&usb3_dwc3 {
+	dr_mode = "otg";
+	xiaomi,dynamic-usb-role;
+};
+
+&pmi8994_smbchg {
+	xiaomi,dynamic-usb-role;
+};
+
 &pmi8994_wled {
 	status = "okay";
 };
